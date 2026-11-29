@@ -56,15 +56,69 @@
     return false;
   }
 
+  // Sirve para <img> (naturalWidth) y para ImageBitmap (width).
   function drawImageCover(context, image, width, height) {
-    const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
-    const drawWidth = image.naturalWidth * scale;
-    const drawHeight = image.naturalHeight * scale;
+    const imageWidth = image.naturalWidth || image.width;
+    const imageHeight = image.naturalHeight || image.height;
+    const scale = Math.max(width / imageWidth, height / imageHeight);
+    const drawWidth = imageWidth * scale;
+    const drawHeight = imageHeight * scale;
     context.drawImage(image, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
   }
 
-  function drawFrame(index) {
-    if (videoMode) return;
+  // Fotogramas ya descomprimidos (ImageBitmap) alrededor del actual. Los 433 descomprimidos ocuparían
+  // ~1,5 GB: con poca memoria el navegador los descarta y, al dibujarlos, los vuelve a descomprimir en el
+  // hilo principal (de 8 a 40 ms cada uno según el equipo), que es lo que da tirones al hacer scroll.
+  // Así solo se descomprimen los cercanos (~180 MB), fuera del hilo principal, y se liberan los lejanos.
+  const BITMAP_RADIUS = 24;
+  const BITMAP_JOBS = 4;
+  const canBitmap = typeof createImageBitmap === "function";
+  const bitmaps = new Map();
+  const pendingBitmaps = new Set();
+  const failedBitmaps = new Set();
+  let lastWanted = 1;
+  let scrollDirection = 1;
+
+  function updateBitmaps(center) {
+    if (!canBitmap || videoMode) return;
+    bitmaps.forEach((bitmap, index) => {
+      if (Math.abs(index - center) > BITMAP_RADIUS) { bitmap.close(); bitmaps.delete(index); }
+    });
+    // Primero los que vienen en el sentido del scroll.
+    for (let distance = 0; distance <= BITMAP_RADIUS && pendingBitmaps.size < BITMAP_JOBS; distance += 1) {
+      for (const index of [center + distance * scrollDirection, center - distance * scrollDirection]) {
+        if (index < 1 || index > FRAME_COUNT || !ready[index] || bitmaps.has(index) || pendingBitmaps.has(index) || failedBitmaps.has(index)) continue;
+        if (pendingBitmaps.size >= BITMAP_JOBS) break;
+        pendingBitmaps.add(index);
+        createImageBitmap(frames[index]).then((bitmap) => {
+          pendingBitmaps.delete(index);
+          const wanted = wantedFrame();
+          if (videoMode || Math.abs(index - wanted) > BITMAP_RADIUS) { bitmap.close(); }
+          else {
+            bitmaps.set(index, bitmap);
+            // Si es el que pide el scroll (o casi), sustituye al provisional.
+            if (Math.abs(index - wanted) <= 2) drawFrame(wanted);
+          }
+          updateBitmaps(wanted);
+        }, () => {
+          // Sin ImageBitmap se dibuja con la imagen normal, como antes.
+          pendingBitmaps.delete(index);
+          failedBitmaps.add(index);
+          // Su hueco queda libre: que siga la cola (este índice ya no se reintenta).
+          updateBitmaps(wantedFrame());
+        });
+      }
+    }
+  }
+
+  // Qué dibujar para un fotograma: el suyo ya descomprimido; si no, uno descomprimido a 1 o 2 fotogramas
+  // (no se nota y no frena el scroll); si no, la imagen normal del más cercano que haya llegado.
+  function frameSource(index) {
+    if (bitmaps.has(index)) return [index, bitmaps.get(index)];
+    for (let distance = 1; distance <= 2; distance += 1) {
+      if (bitmaps.has(index - distance)) return [index - distance, bitmaps.get(index - distance)];
+      if (bitmaps.has(index + distance)) return [index + distance, bitmaps.get(index + distance)];
+    }
     let candidate = index;
     if (!ready[candidate]) {
       let distance = 1;
@@ -74,8 +128,15 @@
         distance += 1;
       }
     }
-    if (!ready[candidate] || currentFrame === candidate) return;
-    drawImageCover(canvasContext, frames[candidate], innerWidth, innerHeight);
+    return ready[candidate] ? [candidate, frames[candidate]] : null;
+  }
+
+  function drawFrame(index) {
+    if (videoMode) return;
+    const found = frameSource(index);
+    if (!found || currentFrame === found[0]) return;
+    const [candidate, source] = found;
+    drawImageCover(canvasContext, source, innerWidth, innerHeight);
     currentFrame = candidate;
     frameCanvas.classList.add("is-ready");
     video.classList.add("is-hidden");
@@ -90,7 +151,11 @@
   let scrollQueued = false;
   function updateFrame() {
     scrollQueued = false;
-    drawFrame(wantedFrame());
+    const wanted = wantedFrame();
+    if (wanted !== lastWanted) scrollDirection = wanted > lastWanted ? 1 : -1;
+    lastWanted = wanted;
+    drawFrame(wanted);
+    updateBitmaps(wanted);
   }
   window.addEventListener("scroll", () => {
     if (!scrollQueued) {
@@ -115,7 +180,42 @@
     clearTimeout(fallbackTimer);
     loading.classList.add("is-done");
     setTimeout(() => loading.remove(), 800);
+    // Con la página ya libre se mide si el equipo va sobrado (ver measurePerformance).
+    setTimeout(measurePerformance, 1000);
   }
+
+  // Modo ligero: se miden unos 2 s de fotogramas; si la mediana pasa de 22 ms (menos de ~45 fps) el
+  // equipo no llega y se pone .perf-lite en <html>, que quita los desenfoques de las tarjetas (la GPU los
+  // rehace en cada paso del scroll porque el fondo cambia), y las almas pasan a 1x. La mediana, y no la
+  // media, para que un tirón suelto no cuente. Se recuerda durante la sesión para no medir en cada recarga.
+  const PERF_KEY = "shenron-perf-lite";
+  function enablePerfLite() {
+    document.documentElement.classList.add("perf-lite");
+    soulsMaxRatio = 1;
+  }
+  function measurePerformance() {
+    let saved = null;
+    try { saved = sessionStorage.getItem(PERF_KEY); } catch (_) { /* Sin almacenamiento: se mide. */ }
+    if (saved !== null) return;
+    // Con la pestaña oculta no corre requestAnimationFrame: se espera a que vuelva a verse.
+    if (document.hidden) { document.addEventListener("visibilitychange", measurePerformance, { once: true }); return; }
+    const SAMPLES = 120;
+    const LIMIT_MS = 22;
+    const deltas = [];
+    let previous = 0;
+    const tick = (time) => {
+      if (document.hidden) { measurePerformance(); return; }
+      if (previous) deltas.push(time - previous);
+      previous = time;
+      if (deltas.length < SAMPLES) { requestAnimationFrame(tick); return; }
+      deltas.sort((a, b) => a - b);
+      const slow = deltas[SAMPLES >> 1] > LIMIT_MS;
+      try { sessionStorage.setItem(PERF_KEY, slow ? "1" : "0"); } catch (_) { /* No se recordará. */ }
+      if (slow) enablePerfLite();
+    };
+    requestAnimationFrame(tick);
+  }
+  try { if (sessionStorage.getItem(PERF_KEY) === "1") document.documentElement.classList.add("perf-lite"); } catch (_) { /* Se medirá. */ }
 
   // Orden de carga y cuántos fotogramas forman la primera tanda, la que hace falta para liberar la página.
   const loadOrder = [];
@@ -156,7 +256,9 @@
     // Los errores también cuentan para la primera tanda: si no, un fotograma que falla dejaría la carga colgada.
     if (inGate) gateDone += 1;
     // Redibuja siempre: si el fotograma que llega es el que pide el scroll, sustituye al vecino provisional.
-    drawFrame(wantedFrame());
+    const wanted = wantedFrame();
+    drawFrame(wanted);
+    if (image && Math.abs(index - wanted) <= BITMAP_RADIUS) updateBitmaps(wanted);
     if (loadedCount === FRAME_COUNT && readyCount < MIN_FRAMES) switchToVideo();
   }
 
@@ -164,6 +266,8 @@
     if (videoMode) return;
     clearTimeout(fallbackTimer);
     videoMode = true;
+    bitmaps.forEach((bitmap) => bitmap.close());
+    bitmaps.clear();
     frameCanvas.classList.remove("is-ready");
     video.classList.remove("is-hidden");
     // drawFrame pausa el vídeo al pintar un fotograma; si llegó a pintarse alguno, hay que reanudarlo.
@@ -230,8 +334,9 @@
       const image = new Image();
       image.decoding = "async";
       image.src = FRAME_PATH(index);
-      image.onload = async () => {
-        try { if (image.decode) await image.decode(); } catch (_) { /* Tras onload la imagen ya se puede dibujar. */ }
+      // Sin image.decode(): descomprimía los 433 al cargar (~1,5 GB de golpe). Ahora se descomprimen
+      // solo los cercanos al scroll, en updateBitmaps.
+      image.onload = () => {
         markFrameLoaded(index, image, inGate);
         loadNext();
       };
@@ -266,7 +371,26 @@
   for (let i = 0; i < particleCount; i += 1) {
     particles.push({ x: Math.random() * innerWidth, y: Math.random() * innerHeight, vx: 0, vy: 0, size: 0.7 + Math.random() * 1.7, phase: Math.random() * Math.PI * 2, speed: 0.2 + Math.random() * 0.5 });
   }
-  fitCanvas(soulsCanvas, soulsContext);
+  // Resolución máxima del lienzo de las almas; el modo ligero la baja a 1.
+  let soulsMaxRatio = document.documentElement.classList.contains("perf-lite") ? 1 : 2;
+  fitCanvas(soulsCanvas, soulsContext, soulsMaxRatio);
+
+  // El halo de un alma se pinta una vez en un lienzo pequeño y luego se copia con su transparencia:
+  // antes se creaba un degradado nuevo por alma en cada fotograma. Mismos colores y paradas que entonces.
+  const SOUL_SPRITE = 64;
+  const soulSprite = document.createElement("canvas");
+  soulSprite.width = soulSprite.height = SOUL_SPRITE;
+  (() => {
+    const context = soulSprite.getContext("2d");
+    const half = SOUL_SPRITE / 2;
+    const glow = context.createRadialGradient(half, half, 0, half, half, half);
+    glow.addColorStop(0, "rgba(212, 247, 223, 1)");
+    glow.addColorStop(0.35, "rgba(138, 224, 186, 0.65)");
+    glow.addColorStop(1, "rgba(21, 155, 112, 0)");
+    context.fillStyle = glow;
+    context.fillRect(0, 0, SOUL_SPRITE, SOUL_SPRITE);
+  })();
+
   window.addEventListener("pointermove", (event) => {
     pointer.x = event.clientX;
     pointer.y = event.clientY;
@@ -275,8 +399,8 @@
   window.addEventListener("pointerleave", () => { pointer.active = false; }, { passive: true });
 
   function animateSouls(time) {
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    if (soulsCanvas.width !== Math.round(innerWidth * ratio) || soulsCanvas.height !== Math.round(innerHeight * ratio)) fitCanvas(soulsCanvas, soulsContext);
+    const ratio = Math.min(window.devicePixelRatio || 1, soulsMaxRatio);
+    if (soulsCanvas.width !== Math.round(innerWidth * ratio) || soulsCanvas.height !== Math.round(innerHeight * ratio)) fitCanvas(soulsCanvas, soulsContext, soulsMaxRatio);
     soulsContext.clearRect(0, 0, innerWidth, innerHeight);
     particles.forEach((particle) => {
       particle.phase += 0.012 * particle.speed;
@@ -299,15 +423,11 @@
       if (particle.y < -12) particle.y = innerHeight + 12;
       if (particle.y > innerHeight + 12) particle.y = -12;
       const alpha = 0.2 + (Math.sin(particle.phase) + 1) * 0.2;
-      const glow = soulsContext.createRadialGradient(particle.x, particle.y, 0, particle.x, particle.y, particle.size * 5);
-      glow.addColorStop(0, `rgba(212, 247, 223, ${alpha})`);
-      glow.addColorStop(0.35, `rgba(138, 224, 186, ${alpha * 0.65})`);
-      glow.addColorStop(1, "rgba(21, 155, 112, 0)");
-      soulsContext.fillStyle = glow;
-      soulsContext.beginPath();
-      soulsContext.arc(particle.x, particle.y, particle.size * 5, 0, Math.PI * 2);
-      soulsContext.fill();
+      const radius = particle.size * 5;
+      soulsContext.globalAlpha = alpha;
+      soulsContext.drawImage(soulSprite, particle.x - radius, particle.y - radius, radius * 2, radius * 2);
     });
+    soulsContext.globalAlpha = 1;
     if (!reducedMotion) requestAnimationFrame(animateSouls);
   }
   requestAnimationFrame(animateSouls);

@@ -273,3 +273,7 @@ h1 em, h2 em { color: var(--foam); font-style: normal; }
   .dragon-ball { width: 44px; height: 44px; margin: -22px; }
   .dragon-ball i { width: 31px; font-size: 10px; }
 }
+/* Modo ligero (lo pone script.js si el equipo no llega a ~45 fps): sin desenfoque tras las tarjetas, que la
+   GPU rehace en cada paso del scroll. A cambio, fondos más opacos para que el texto se siga leyendo igual. */
+html.perf-lite .story__card, html.perf-lite .spheres__intro { backdrop-filter: none; background: linear-gradient(135deg, rgba(7, 40, 29, .93), rgba(5, 27, 21, .86)); }
+html.perf-lite .cycle__step, html.perf-lite .rule { backdrop-filter: none; background: rgba(5, 27, 21, .84); }
