@@ -8,14 +8,18 @@
     <title>Shenron — El ciclo eterno</title>
     <link rel="canonical" href="https://shenronwebsite.vercel.app/" />
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
-    <link rel="preload" as="image" href="assets/poster/shenron-poster.jpg" fetchpriority="high" />
     <link rel="preload" as="font" type="font/woff2" href="assets/fonts/dm-sans-latin.woff2" crossorigin />
     <link rel="stylesheet" href="styles.css" />
     <script src="script.js" defer></script>
   </head>
   <body>
     <div class="scene" aria-hidden="true">
-      <video id="fallback-video" class="scene__video" src="Shenron_video.mp4" poster="assets/poster/shenron-poster.jpg" muted loop playsinline preload="none"></video>
+      <picture>
+        <source type="image/avif" media="(max-aspect-ratio: 3/4)" srcset="assets/poster/shenron-poster-vertical-540.avif 540w, assets/poster/shenron-poster-vertical-810.avif 810w" sizes="75vh" />
+        <source type="image/avif" srcset="assets/poster/shenron-poster-1280.avif 1280w, assets/poster/shenron-poster-1920.avif 1920w" sizes="max(100vw, 178vh)" />
+        <img id="poster" class="scene__poster" src="assets/poster/shenron-poster.jpg" width="1920" height="1080" alt="" fetchpriority="high" />
+      </picture>
+      <video id="fallback-video" class="scene__video" src="Shenron_video.mp4" muted loop playsinline preload="none"></video>
       <canvas id="frame-canvas" class="scene__canvas"></canvas>
       <canvas id="souls-canvas" class="scene__souls"></canvas>
       <div class="scene__veil"></div>

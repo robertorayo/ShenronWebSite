@@ -10,6 +10,7 @@
   const frameCanvas = document.querySelector("#frame-canvas");
   const frameContext = frameCanvas.getContext("2d", { alpha: false });
   const video = document.querySelector("#fallback-video");
+  const poster = document.querySelector("#poster");
   const loading = document.querySelector("#loading");
   const loadingBar = document.querySelector("#loading-bar");
   const loadingPercent = document.querySelector("#loading-percent");
@@ -303,6 +304,9 @@
     }, { once: true });
     notice.showModal();
   }
+
+  // El vídeo es semitransparente: sin retirar el póster, se vería quieto por debajo.
+  video.addEventListener("playing", () => poster.classList.add("is-hidden"), { once: true });
 
   fitCanvas(frameCanvas, canvasContext, 1);
   // El vídeo (8 MB) solo se pide cuando se va a usar: si se descargara siempre, competiría con los
